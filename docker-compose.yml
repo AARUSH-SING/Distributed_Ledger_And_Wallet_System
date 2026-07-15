@@ -1,0 +1,135 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: finlego
+      POSTGRES_PASSWORD: finlego_dev
+      POSTGRES_DB: ledger
+    ports:
+      - "15432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finlego -d ledger"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "16379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redpanda:
+    image: redpandadata/redpanda:v24.2.4
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --node-id=0
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://redpanda:9092
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  temporal:
+    image: temporalio/auto-setup:1.25.0
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: finlego
+      POSTGRES_PWD: finlego_dev
+      POSTGRES_SEEDS: postgres
+    ports:
+      - "7233:7233"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:3000
+    ports:
+      - "8088:8080"
+    depends_on:
+      - temporal
+
+  posting-engine:
+    build:
+      context: ./services/posting-engine
+    environment:
+      DATABASE_URL: postgres://finlego:finlego_dev@postgres:5432/ledger?sslmode=disable
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      HTTP_ADDR: ":8080"
+    ports:
+      - "18080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+
+  api-gateway:
+    build:
+      context: ./services/api-gateway
+    environment:
+      POSTING_ENGINE_URL: http://posting-engine:8080
+      DATABASE_URL: postgres://finlego:finlego_dev@postgres:5432/ledger?sslmode=disable
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      TEMPORAL_ADDRESS: temporal:7233
+      HTTP_PORT: "3001"
+      WORKFLOW_TASK_QUEUE: finlego-workflows
+    ports:
+      - "3001:3001"
+    depends_on:
+      - posting-engine
+      - temporal
+
+  workflow-worker:
+    build:
+      context: ./services/api-gateway
+    environment:
+      POSTING_ENGINE_URL: http://posting-engine:8080
+      DATABASE_URL: postgres://finlego:finlego_dev@postgres:5432/ledger?sslmode=disable
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      TEMPORAL_ADDRESS: temporal:7233
+      WORKFLOW_TASK_QUEUE: finlego-workflows
+    command: ["node", "dist/workflows/worker.js"]
+    depends_on:
+      - posting-engine
+      - temporal
+      - postgres
+
+  dashboard:
+    build:
+      context: ./dashboard
+    environment:
+      VITE_API_URL: http://localhost:3001
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api-gateway
+
+volumes:
+  postgres_data:
