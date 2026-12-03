@@ -133,21 +133,20 @@ All amounts stored as `BIGINT` in minor units (cents). Never floats.
 - [x] Admin dashboard with integrity monitoring
 - [x] Basic reconciliation engine
 
-### Fintech-Grade (scaffolded)
+### Fintech-Grade (implemented)
 - [x] Multi-tenant support
 - [x] Reconciliation engine with case management
 - [x] External references
-- [x] Temporal workflow definitions
+- [x] Temporal workflow definitions & worker deployment
 - [x] Kafka event publishing
 - [x] Audit and statement APIs
-- [ ] Temporal worker deployment
 - [ ] Webhook adapters for banks/processors
 
 ### Standout
 - [x] AI anomaly detection (drift, suspense, expired holds)
-- [ ] Multi-currency FX flows
-- [ ] Risk controls and spend limits enforcement
-- [ ] Closed periods and finance exports
+- [x] Multi-currency FX workflow & dual-currency balanced entries
+- [x] Risk controls and spend limits enforcement (`per_txn_max`, `velocity_daily`, `velocity_monthly`, `risk_flag`)
+- [x] Closed accounting periods enforcement
 - [ ] Performance testing under burst traffic
 
 ## What Makes This Attractive to Fintechs

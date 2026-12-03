@@ -27,14 +27,24 @@ export function registerRoutes(app: Express, deps: Deps) {
   // Wallet endpoints
   app.post('/api/v1/wallets', async (req: Request, res: Response) => {
     try {
-      const { owner_id, owner_type = 'user', currency = 'USD', wallet_type = 'user_wallet' } = req.body;
+      const { owner_id, owner_type = 'user', currency = 'USD' } = req.body;
+      const accountType = req.body.account_type ?? req.body.wallet_type ?? 'user_wallet';
       const tenantId = req.body.tenant_id ?? config.demoTenantId;
+
+      if (typeof owner_id !== 'string' || !owner_id.trim()) {
+        res.status(400).json({ error: 'owner_id is required' });
+        return;
+      }
+      if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency)) {
+        res.status(400).json({ error: 'currency must be a 3-letter uppercase ISO code' });
+        return;
+      }
 
       const account = await posting.createAccount({
         tenant_id: tenantId,
         owner_type,
-        owner_id,
-        account_type: wallet_type,
+        owner_id: owner_id.trim(),
+        account_type: accountType,
         currency,
       });
 
@@ -79,6 +89,15 @@ export function registerRoutes(app: Express, deps: Deps) {
   app.post('/api/v1/transfers', async (req: Request, res: Response) => {
     try {
       const tenantId = req.body.tenant_id ?? config.demoTenantId;
+      const { from_account_id, to_account_id, amount_minor } = req.body;
+      if (!from_account_id || !to_account_id) {
+        res.status(400).json({ error: 'from_account_id and to_account_id are required' });
+        return;
+      }
+      if (!Number.isInteger(amount_minor) || amount_minor <= 0) {
+        res.status(400).json({ error: 'amount_minor must be a positive integer' });
+        return;
+      }
       const idempotencyKey = req.headers['idempotency-key'] as string ?? req.body.idempotency_key ?? uuidv4();
 
       const result = await posting.transfer({
@@ -123,6 +142,15 @@ export function registerRoutes(app: Express, deps: Deps) {
   app.post('/api/v1/holds', async (req: Request, res: Response) => {
     try {
       const tenantId = req.body.tenant_id ?? config.demoTenantId;
+      const { account_id, amount_minor } = req.body;
+      if (!account_id) {
+        res.status(400).json({ error: 'account_id is required' });
+        return;
+      }
+      if (!Number.isInteger(amount_minor) || amount_minor <= 0) {
+        res.status(400).json({ error: 'amount_minor must be a positive integer' });
+        return;
+      }
       const idempotencyKey = req.headers['idempotency-key'] as string ?? req.body.idempotency_key ?? uuidv4();
 
       const result = await posting.placeHold({
@@ -230,6 +258,14 @@ export function registerRoutes(app: Express, deps: Deps) {
     try {
       const tenantId = req.body.tenant_id ?? config.demoTenantId;
       const { to_account_id, amount_minor, currency = 'USD', reference_id, actor } = req.body;
+      if (!to_account_id) {
+        res.status(400).json({ error: 'to_account_id is required' });
+        return;
+      }
+      if (!Number.isInteger(amount_minor) || amount_minor <= 0) {
+        res.status(400).json({ error: 'amount_minor must be a positive integer' });
+        return;
+      }
 
       const treasury = await pool.query(
         `SELECT id FROM accounts WHERE tenant_id = $1 AND account_type = 'treasury' AND currency = $2 LIMIT 1`,
@@ -251,6 +287,15 @@ export function registerRoutes(app: Express, deps: Deps) {
           { account_id: to_account_id, direction: 'credit', amount_minor, currency },
         ],
       });
+
+      await reconciliation.logAudit(
+        tenantId,
+        'transaction',
+        (result as { transaction_id: string }).transaction_id,
+        'deposit.posted',
+        actor ?? 'api',
+        { to_account_id, amount_minor, currency }
+      );
 
       res.status(201).json(result);
     } catch (err) {
@@ -321,6 +366,66 @@ export function registerRoutes(app: Express, deps: Deps) {
       const tenantId = (req.query.tenant_id as string) ?? config.demoTenantId;
       const trail = await reconciliation.getAuditTrail(tenantId);
       res.json(trail);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // Spend controls
+  app.get('/api/v1/spend-controls', async (req: Request, res: Response) => {
+    try {
+      const tenantId = (req.query.tenant_id as string) ?? config.demoTenantId;
+      const accountId = req.query.account_id as string | undefined;
+      const query = accountId
+        ? `SELECT * FROM spend_controls WHERE tenant_id = $1 AND account_id = $2 ORDER BY created_at DESC`
+        : `SELECT * FROM spend_controls WHERE tenant_id = $1 ORDER BY created_at DESC`;
+      const params = accountId ? [tenantId, accountId] : [tenantId];
+      const result = await pool.query(query, params);
+      res.json(result.rows);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  app.post('/api/v1/spend-controls', async (req: Request, res: Response) => {
+    try {
+      const tenantId = req.body.tenant_id ?? config.demoTenantId;
+      const { account_id, control_type, limit_minor, currency = 'USD', actor = 'api' } = req.body;
+      if (!account_id || !control_type) {
+        res.status(400).json({ error: 'account_id and control_type are required' });
+        return;
+      }
+      const inserted = await pool.query(
+        `INSERT INTO spend_controls (tenant_id, account_id, control_type, limit_minor, currency)
+         VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+        [tenantId, account_id, control_type, limit_minor ?? null, currency]
+      );
+      await reconciliation.logAudit(tenantId, 'spend_control', inserted.rows[0].id, 'spend_control.created', actor, req.body);
+      res.status(201).json(inserted.rows[0]);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // Closed accounting periods
+  app.post('/api/v1/accounting-periods/close', async (req: Request, res: Response) => {
+    try {
+      const tenantId = req.body.tenant_id ?? config.demoTenantId;
+      const { period_start, period_end, closed_by = 'ops' } = req.body;
+      if (!period_start || !period_end) {
+        res.status(400).json({ error: 'period_start and period_end are required' });
+        return;
+      }
+      const result = await pool.query(
+        `INSERT INTO accounting_periods (tenant_id, period_start, period_end, status, closed_at, closed_by)
+         VALUES ($1, $2, $3, 'closed', now(), $4)
+         ON CONFLICT (tenant_id, period_start, period_end)
+         DO UPDATE SET status = 'closed', closed_at = now(), closed_by = EXCLUDED.closed_by
+         RETURNING *`,
+        [tenantId, period_start, period_end, closed_by]
+      );
+      await reconciliation.logAudit(tenantId, 'accounting_period', result.rows[0].id, 'period.closed', closed_by, { period_start, period_end });
+      res.status(201).json(result.rows[0]);
     } catch (err) {
       handleError(res, err);
     }

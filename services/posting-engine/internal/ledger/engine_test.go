@@ -2,62 +2,76 @@ package ledger
 
 import (
 	"context"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/finlego/posting-engine/internal/events"
 	"github.com/finlego/posting-engine/internal/models"
 	"github.com/finlego/posting-engine/internal/store"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
-func setupTestEngine(t *testing.T) (*Engine, func()) {
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func setupTestEngine(t *testing.T) (*Engine, uuid.UUID, func()) {
+	t.Helper()
 	ctx := context.Background()
 
-	// Connect to local database mapped by Docker Compose on port 15432
-	db, err := store.NewPostgres(ctx, "postgres://finlego:finlego_dev@localhost:15432/ledger?sslmode=disable")
+	dbURL := envOr("TEST_DATABASE_URL", "postgres://finlego:finlego_dev@localhost:15432/ledger?sslmode=disable")
+	db, err := store.NewPostgres(ctx, dbURL)
 	if err != nil {
 		t.Fatalf("failed to connect to test db: %v", err)
 	}
 
-	// Connect to local Redis mapped on port 16379
+	redisAddr := envOr("TEST_REDIS_URL", "localhost:16379")
 	rClient := redis.NewClient(&redis.Options{
-		Addr: "localhost:16379",
+		Addr: redisAddr,
 	})
 	if err := rClient.Ping(ctx).Err(); err != nil {
 		t.Fatalf("failed to connect to test redis: %v", err)
 	}
 
-	// Clean up data for clean test runs
-	_, _ = db.Pool.Exec(ctx, "TRUNCATE accounting_periods, holds, entries, transactions, balance_snapshots, accounts CASCADE")
-	if err := rClient.FlushAll(ctx).Err(); err != nil {
-		t.Fatalf("failed to flush redis: %v", err)
+	tenantID := uuid.New()
+	_, err = db.Pool.Exec(ctx,
+		`INSERT INTO tenants (id, name, slug) VALUES ($1, $2, $3)`,
+		tenantID, "Test Tenant", "test-"+tenantID.String()[:8],
+	)
+	if err != nil {
+		t.Fatalf("failed to create test tenant: %v", err)
 	}
 
-	// Setup Demo Tenant
-	_, _ = db.Pool.Exec(ctx, "INSERT INTO tenants (id, name, slug) VALUES ('00000000-0000-0000-0000-000000000001', 'Demo Tenant', 'demo') ON CONFLICT DO NOTHING")
-
-	publisher := events.NewPublisher("localhost:9092")
-
-	eng := NewEngine(db, rClient, publisher)
+	eng := NewEngine(db, rClient, nil)
 
 	cleanup := func() {
+		cleanupCtx := context.Background()
+		_, _ = db.Pool.Exec(cleanupCtx, `DELETE FROM entries WHERE transaction_id IN (SELECT id FROM transactions WHERE tenant_id = $1)`, tenantID)
+		_, _ = db.Pool.Exec(cleanupCtx, `DELETE FROM holds WHERE tenant_id = $1`, tenantID)
+		_, _ = db.Pool.Exec(cleanupCtx, `DELETE FROM idempotency_records WHERE tenant_id = $1`, tenantID)
+		_, _ = db.Pool.Exec(cleanupCtx, `DELETE FROM spend_controls WHERE tenant_id = $1`, tenantID)
+		_, _ = db.Pool.Exec(cleanupCtx, `DELETE FROM accounting_periods WHERE tenant_id = $1`, tenantID)
+		_, _ = db.Pool.Exec(cleanupCtx, `DELETE FROM transactions WHERE tenant_id = $1`, tenantID)
+		_, _ = db.Pool.Exec(cleanupCtx, `DELETE FROM balance_snapshots WHERE account_id IN (SELECT id FROM accounts WHERE tenant_id = $1)`, tenantID)
+		_, _ = db.Pool.Exec(cleanupCtx, `DELETE FROM accounts WHERE tenant_id = $1`, tenantID)
+		_, _ = db.Pool.Exec(cleanupCtx, `DELETE FROM tenants WHERE id = $1`, tenantID)
 		rClient.Close()
-		publisher.Close()
 		db.Close()
 	}
 
-	return eng, cleanup
+	return eng, tenantID, cleanup
 }
 
 func TestCoreLedger_CreateAccount(t *testing.T) {
-	eng, cleanup := setupTestEngine(t)
+	eng, tenantID, cleanup := setupTestEngine(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	tenantID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 
 	acct, err := eng.CreateAccount(ctx, models.CreateAccountRequest{
 		TenantID:    tenantID,
@@ -84,11 +98,10 @@ func TestCoreLedger_CreateAccount(t *testing.T) {
 }
 
 func TestCoreLedger_Post_BalancedAndUnbalanced(t *testing.T) {
-	eng, cleanup := setupTestEngine(t)
+	eng, tenantID, cleanup := setupTestEngine(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	tenantID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 
 	// Create settlement and user accounts
 	settlement, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{
@@ -149,11 +162,10 @@ func TestCoreLedger_Post_BalancedAndUnbalanced(t *testing.T) {
 }
 
 func TestCoreLedger_NegativeBalanceProtection(t *testing.T) {
-	eng, cleanup := setupTestEngine(t)
+	eng, tenantID, cleanup := setupTestEngine(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	tenantID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 
 	// Create user wallets
 	u1, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-1", AccountType: models.UserWallet, Currency: "USD"})
@@ -192,11 +204,10 @@ func TestCoreLedger_NegativeBalanceProtection(t *testing.T) {
 }
 
 func TestCoreLedger_ConcurrencyLocking(t *testing.T) {
-	eng, cleanup := setupTestEngine(t)
+	eng, tenantID, cleanup := setupTestEngine(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	tenantID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 
 	// Create account and fund it with $10.00
 	u1, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-1", AccountType: models.UserWallet, Currency: "USD"})
@@ -261,11 +272,10 @@ func TestCoreLedger_ConcurrencyLocking(t *testing.T) {
 }
 
 func TestCoreLedger_ClosedPeriod(t *testing.T) {
-	eng, cleanup := setupTestEngine(t)
+	eng, tenantID, cleanup := setupTestEngine(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	tenantID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 
 	// Close a period (Jan 1, 2026 to Jan 31, 2026)
 	_, err := eng.db.Pool.Exec(ctx, `
@@ -298,11 +308,10 @@ func TestCoreLedger_ClosedPeriod(t *testing.T) {
 }
 
 func TestCoreLedger_Holds(t *testing.T) {
-	eng, cleanup := setupTestEngine(t)
+	eng, tenantID, cleanup := setupTestEngine(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	tenantID := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 
 	u1, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-1", AccountType: models.UserWallet, Currency: "USD"})
 	u2, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-2", AccountType: models.UserWallet, Currency: "USD"})
@@ -355,5 +364,197 @@ func TestCoreLedger_Holds(t *testing.T) {
 	bal2, _ := eng.GetBalance(ctx, u2.ID)
 	if bal2.AvailableBalanceMinor != 400 || bal2.PostedBalanceMinor != 400 {
 		t.Errorf("incorrect user-2 balances after capture: %+v", bal2)
+	}
+}
+
+func TestCoreLedger_Reversal(t *testing.T) {
+	eng, tenantID, cleanup := setupTestEngine(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	treasury, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "system", OwnerID: "platform", AccountType: models.Treasury, Currency: "USD"})
+	u1, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-1", AccountType: models.UserWallet, Currency: "USD"})
+	u2, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-2", AccountType: models.UserWallet, Currency: "USD"})
+
+	_, _ = eng.Post(ctx, models.PostRequest{
+		TenantID:       tenantID,
+		Type:           models.Deposit,
+		IdempotencyKey: "rev-fund",
+		Entries: []models.EntryLine{
+			{AccountID: treasury.ID, Direction: models.Debit, AmountMinor: 1000, Currency: "USD"},
+			{AccountID: u1.ID, Direction: models.Credit, AmountMinor: 1000, Currency: "USD"},
+		},
+	})
+
+	xfer, err := eng.Transfer(ctx, models.TransferRequest{
+		TenantID:       tenantID,
+		FromAccountID:  u1.ID,
+		ToAccountID:    u2.ID,
+		AmountMinor:    350,
+		Currency:       "USD",
+		IdempotencyKey: "rev-xfer",
+	})
+	if err != nil {
+		t.Fatalf("transfer failed: %v", err)
+	}
+
+	_, err = eng.Reverse(ctx, models.ReversalRequest{
+		TenantID:              tenantID,
+		IdempotencyKey:        "rev-1",
+		OriginalTransactionID: xfer.TransactionID,
+		Reason:                "customer dispute",
+		Actor:                 "ops",
+	})
+	if err != nil {
+		t.Fatalf("reverse failed: %v", err)
+	}
+
+	b1, _ := eng.GetBalance(ctx, u1.ID)
+	b2, _ := eng.GetBalance(ctx, u2.ID)
+	if b1.PostedBalanceMinor != 1000 || b2.PostedBalanceMinor != 0 {
+		t.Errorf("expected balances restored (1000, 0), got (%d, %d)", b1.PostedBalanceMinor, b2.PostedBalanceMinor)
+	}
+
+	if _, err := eng.Reverse(ctx, models.ReversalRequest{
+		TenantID:              tenantID,
+		IdempotencyKey:        "rev-2",
+		OriginalTransactionID: xfer.TransactionID,
+	}); err != ErrAlreadyReversed {
+		t.Errorf("expected ErrAlreadyReversed, got %v", err)
+	}
+}
+
+func TestCoreLedger_IdempotencyDBFallback(t *testing.T) {
+	eng, tenantID, cleanup := setupTestEngine(t)
+	defer cleanup()
+
+	// Disable Redis to exercise the PostgreSQL idempotency_records fallback.
+	noRedisEng := NewEngine(eng.db, nil, nil)
+	ctx := context.Background()
+
+	treasury, _ := noRedisEng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "system", OwnerID: "platform", AccountType: models.Treasury, Currency: "USD"})
+	u1, _ := noRedisEng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-db-idem", AccountType: models.UserWallet, Currency: "USD"})
+
+	req := models.PostRequest{
+		TenantID:       tenantID,
+		Type:           models.Deposit,
+		IdempotencyKey: "db-idem-key-1",
+		Entries: []models.EntryLine{
+			{AccountID: treasury.ID, Direction: models.Debit, AmountMinor: 500, Currency: "USD"},
+			{AccountID: u1.ID, Direction: models.Credit, AmountMinor: 500, Currency: "USD"},
+		},
+	}
+
+	r1, err := noRedisEng.Post(ctx, req)
+	if err != nil {
+		t.Fatalf("first post failed: %v", err)
+	}
+	r2, err := noRedisEng.Post(ctx, req)
+	if err != nil {
+		t.Fatalf("idempotent replay failed: %v", err)
+	}
+	if r1.TransactionID != r2.TransactionID {
+		t.Errorf("expected same transaction ID on replay, got %s vs %s", r1.TransactionID, r2.TransactionID)
+	}
+
+	bal, _ := noRedisEng.GetBalance(ctx, u1.ID)
+	if bal.PostedBalanceMinor != 500 {
+		t.Errorf("expected balance 500 after idempotent replay, got %d", bal.PostedBalanceMinor)
+	}
+}
+
+func TestCoreLedger_SpendControls(t *testing.T) {
+	eng, tenantID, cleanup := setupTestEngine(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	treasury, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "system", OwnerID: "platform", AccountType: models.Treasury, Currency: "USD"})
+	u1, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-sc-1", AccountType: models.UserWallet, Currency: "USD"})
+	u2, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-sc-2", AccountType: models.UserWallet, Currency: "USD"})
+
+	_, _ = eng.Post(ctx, models.PostRequest{
+		TenantID:       tenantID,
+		Type:           models.Deposit,
+		IdempotencyKey: "sc-fund",
+		Entries: []models.EntryLine{
+			{AccountID: treasury.ID, Direction: models.Debit, AmountMinor: 5000, Currency: "USD"},
+			{AccountID: u1.ID, Direction: models.Credit, AmountMinor: 5000, Currency: "USD"},
+		},
+	})
+
+	_, err := eng.db.Pool.Exec(ctx, `
+		INSERT INTO spend_controls (tenant_id, account_id, control_type, limit_minor, currency)
+		VALUES ($1, $2, 'per_txn_max', 500, 'USD'),
+		       ($1, $2, 'velocity_daily', 800, 'USD')
+	`, tenantID, u1.ID)
+	if err != nil {
+		t.Fatalf("insert spend controls: %v", err)
+	}
+
+	// Exceeds per_txn_max (600 > 500)
+	if _, err := eng.Transfer(ctx, models.TransferRequest{
+		TenantID:       tenantID,
+		FromAccountID:  u1.ID,
+		ToAccountID:    u2.ID,
+		AmountMinor:    600,
+		Currency:       "USD",
+		IdempotencyKey: "sc-over-max",
+	}); err != ErrSpendControlExceeded {
+		t.Errorf("expected ErrSpendControlExceeded for per_txn_max, got %v", err)
+	}
+
+	// First 450 succeeds
+	if _, err := eng.Transfer(ctx, models.TransferRequest{
+		TenantID:       tenantID,
+		FromAccountID:  u1.ID,
+		ToAccountID:    u2.ID,
+		AmountMinor:    450,
+		Currency:       "USD",
+		IdempotencyKey: "sc-ok-1",
+	}); err != nil {
+		t.Fatalf("expected transfer under limit to succeed, got %v", err)
+	}
+
+	// Second 450 exceeds velocity_daily (450 + 450 = 900 > 800)
+	if _, err := eng.Transfer(ctx, models.TransferRequest{
+		TenantID:       tenantID,
+		FromAccountID:  u1.ID,
+		ToAccountID:    u2.ID,
+		AmountMinor:    450,
+		Currency:       "USD",
+		IdempotencyKey: "sc-over-daily",
+	}); err != ErrSpendControlExceeded {
+		t.Errorf("expected ErrSpendControlExceeded for velocity_daily, got %v", err)
+	}
+}
+
+func TestCoreLedger_FrozenAccountHold(t *testing.T) {
+	eng, tenantID, cleanup := setupTestEngine(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	treasury, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "system", OwnerID: "platform", AccountType: models.Treasury, Currency: "USD"})
+	u1, _ := eng.CreateAccount(ctx, models.CreateAccountRequest{TenantID: tenantID, OwnerType: "user", OwnerID: "user-frozen", AccountType: models.UserWallet, Currency: "USD"})
+
+	_, _ = eng.Post(ctx, models.PostRequest{
+		TenantID:       tenantID,
+		Type:           models.Deposit,
+		IdempotencyKey: "frozen-fund",
+		Entries: []models.EntryLine{
+			{AccountID: treasury.ID, Direction: models.Debit, AmountMinor: 1000, Currency: "USD"},
+			{AccountID: u1.ID, Direction: models.Credit, AmountMinor: 1000, Currency: "USD"},
+		},
+	})
+
+	_, _ = eng.db.Pool.Exec(ctx, `UPDATE accounts SET status = 'frozen' WHERE id = $1`, u1.ID)
+
+	if _, err := eng.PlaceHold(ctx, models.HoldRequest{
+		TenantID:       tenantID,
+		AccountID:      u1.ID,
+		AmountMinor:    200,
+		Currency:       "USD",
+		IdempotencyKey: "frozen-hold",
+	}); err != ErrAccountFrozen {
+		t.Errorf("expected ErrAccountFrozen, got %v", err)
 	}
 }

@@ -2,6 +2,8 @@ package ledger
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,21 +15,24 @@ import (
 	"github.com/finlego/posting-engine/internal/store"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/redis/go-redis/v9"
 )
 
 var (
-	ErrUnbalanced       = errors.New("entries do not balance: debits must equal credits per currency")
-	ErrInsufficientFunds = errors.New("insufficient available balance")
+	ErrUnbalanced           = errors.New("entries do not balance: debits must equal credits per currency")
+	ErrInsufficientFunds    = errors.New("insufficient available balance")
 	ErrDuplicateIdempotency = errors.New("duplicate idempotency key")
-	ErrAccountNotFound  = errors.New("account not found")
-	ErrAccountFrozen    = errors.New("account is frozen or closed")
-	ErrTransactionNotFound = errors.New("transaction not found")
-	ErrAlreadyReversed  = errors.New("transaction already reversed")
-	ErrHoldNotFound     = errors.New("hold not found")
-	ErrHoldNotActive    = errors.New("hold is not active")
-	ErrInvalidAmount    = errors.New("amount must be positive")
-	ErrClosedPeriod     = errors.New("accounting period is closed")
+	ErrAccountNotFound      = errors.New("account not found")
+	ErrAccountFrozen        = errors.New("account is frozen or closed")
+	ErrTransactionNotFound  = errors.New("transaction not found")
+	ErrAlreadyReversed      = errors.New("transaction already reversed")
+	ErrHoldNotFound         = errors.New("hold not found")
+	ErrHoldNotActive        = errors.New("hold is not active")
+	ErrInvalidAmount        = errors.New("amount must be positive")
+	ErrClosedPeriod         = errors.New("accounting period is closed")
+	ErrSpendControlExceeded = errors.New("spend control limit exceeded")
+	ErrRiskBlocked          = errors.New("account blocked by active risk control")
 )
 
 type Engine struct {
@@ -119,6 +124,10 @@ func (e *Engine) Post(ctx context.Context, req models.PostRequest) (*models.Post
 		return nil, err
 	}
 
+	if err := e.checkSpendControls(ctx, tx, req.TenantID, req.Entries, accountTypes); err != nil {
+		return nil, err
+	}
+
 	metaJSON, _ := json.Marshal(req.Metadata)
 
 	var txnID uuid.UUID
@@ -179,18 +188,22 @@ func (e *Engine) Post(ctx context.Context, req models.PostRequest) (*models.Post
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-
 	result := &models.PostResult{
 		TransactionID: txnID,
 		Status:        "posted",
 		Entries:       len(req.Entries),
 	}
 
+	if err := e.saveIdempotencyRecord(ctx, tx, req.TenantID, req.IdempotencyKey, req, result, 201); err != nil {
+		return nil, fmt.Errorf("save idempotency record: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
 	e.cacheIdempotency(ctx, req.TenantID, req.IdempotencyKey, result)
-	e.publisher.Publish(ctx, events.LedgerEvent{
+	e.publishEvent(ctx, events.LedgerEvent{
 		EventType:     "transaction.posted",
 		TenantID:      req.TenantID,
 		TransactionID: txnID,
@@ -252,6 +265,14 @@ func (e *Engine) PlaceHold(ctx context.Context, req models.HoldRequest) (*models
 		return nil, err
 	}
 
+	if err := e.checkAccountStatus(ctx, tx, req.AccountID); err != nil {
+		return nil, err
+	}
+
+	if err := e.checkClosedPeriod(ctx, tx, req.TenantID, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+
 	var available int64
 	err = tx.QueryRow(ctx, `
 		SELECT available_balance_minor FROM balance_snapshots WHERE account_id = $1 FOR UPDATE
@@ -296,13 +317,17 @@ func (e *Engine) PlaceHold(ctx context.Context, req models.HoldRequest) (*models
 		return nil, err
 	}
 
+	result := &models.HoldResult{HoldID: holdID, TransactionID: txnID}
+	if err := e.saveIdempotencyRecord(ctx, tx, req.TenantID, req.IdempotencyKey, req, result, 201); err != nil {
+		return nil, fmt.Errorf("save idempotency record: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 
-	result := &models.HoldResult{HoldID: holdID, TransactionID: txnID}
 	e.cacheIdempotencyHold(ctx, req.TenantID, req.IdempotencyKey, result)
-	e.publisher.Publish(ctx, events.LedgerEvent{
+	e.publishEvent(ctx, events.LedgerEvent{
 		EventType: "hold.placed",
 		TenantID:  req.TenantID,
 		AccountID: req.AccountID,
@@ -313,6 +338,12 @@ func (e *Engine) PlaceHold(ctx context.Context, req models.HoldRequest) (*models
 }
 
 func (e *Engine) ReleaseHold(ctx context.Context, tenantID uuid.UUID, holdID uuid.UUID, idempotencyKey, actor string) (*models.HoldResult, error) {
+	if cached, err := e.checkIdempotencyHold(ctx, tenantID, idempotencyKey); err != nil {
+		return nil, err
+	} else if cached != nil {
+		return cached, nil
+	}
+
 	tx, err := e.db.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -360,14 +391,34 @@ func (e *Engine) ReleaseHold(ctx context.Context, tenantID uuid.UUID, holdID uui
 		return nil, err
 	}
 
+	result := &models.HoldResult{HoldID: holdID, TransactionID: txnID}
+	if err := e.saveIdempotencyRecord(ctx, tx, tenantID, idempotencyKey, map[string]any{"hold_id": holdID, "action": "release"}, result, 200); err != nil {
+		return nil, fmt.Errorf("save idempotency record: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 
-	return &models.HoldResult{HoldID: holdID, TransactionID: txnID}, nil
+	e.cacheIdempotencyHold(ctx, tenantID, idempotencyKey, result)
+	e.publishEvent(ctx, events.LedgerEvent{
+		EventType:     "hold.released",
+		TenantID:      tenantID,
+		TransactionID: txnID,
+		AccountID:     hold.AccountID,
+		Payload:       map[string]any{"hold_id": holdID, "amount_minor": hold.AmountMinor},
+	})
+
+	return result, nil
 }
 
 func (e *Engine) CaptureHold(ctx context.Context, tenantID uuid.UUID, holdID uuid.UUID, toAccountID uuid.UUID, idempotencyKey, actor string) (*models.PostResult, error) {
+	if cached, err := e.checkIdempotency(ctx, tenantID, idempotencyKey); err != nil {
+		return nil, err
+	} else if cached != nil {
+		return cached, nil
+	}
+
 	tx, err := e.db.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -391,8 +442,16 @@ func (e *Engine) CaptureHold(ctx context.Context, tenantID uuid.UUID, holdID uui
 	}
 
 	accountIDs := []uuid.UUID{hold.AccountID, toAccountID}
+	sort.Slice(accountIDs, func(i, j int) bool {
+		return accountIDs[i].String() < accountIDs[j].String()
+	})
 	if _, err := e.lockAccounts(ctx, tx, accountIDs); err != nil {
 		return nil, err
+	}
+	for _, aid := range accountIDs {
+		if err := e.checkAccountStatus(ctx, tx, aid); err != nil {
+			return nil, err
+		}
 	}
 
 	var txnID uuid.UUID
@@ -466,11 +525,25 @@ func (e *Engine) CaptureHold(ctx context.Context, tenantID uuid.UUID, holdID uui
 		return nil, err
 	}
 
+	result := &models.PostResult{TransactionID: txnID, Status: "posted", Entries: 2}
+	if err := e.saveIdempotencyRecord(ctx, tx, tenantID, idempotencyKey, map[string]any{"hold_id": holdID, "to_account_id": toAccountID, "action": "capture"}, result, 201); err != nil {
+		return nil, fmt.Errorf("save idempotency record: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 
-	return &models.PostResult{TransactionID: txnID, Status: "posted", Entries: 2}, nil
+	e.cacheIdempotency(ctx, tenantID, idempotencyKey, result)
+	e.publishEvent(ctx, events.LedgerEvent{
+		EventType:     "hold.captured",
+		TenantID:      tenantID,
+		TransactionID: txnID,
+		AccountID:     hold.AccountID,
+		Payload:       map[string]any{"hold_id": holdID, "to_account_id": toAccountID, "amount_minor": hold.AmountMinor},
+	})
+
+	return result, nil
 }
 
 func (e *Engine) Reverse(ctx context.Context, req models.ReversalRequest) (*models.PostResult, error) {
@@ -507,14 +580,13 @@ func (e *Engine) Reverse(ctx context.Context, req models.ReversalRequest) (*mode
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var entries []models.EntryLine
-	var accountIDs []uuid.UUID
 	for rows.Next() {
 		var entry models.EntryLine
 		var dir string
 		if err := rows.Scan(&entry.AccountID, &dir, &entry.AmountMinor, &entry.Currency); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		if dir == "debit" {
@@ -523,8 +595,14 @@ func (e *Engine) Reverse(ctx context.Context, req models.ReversalRequest) (*mode
 			entry.Direction = models.Debit
 		}
 		entries = append(entries, entry)
-		accountIDs = append(accountIDs, entry.AccountID)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	accountIDs := uniqueAccountIDs(entries)
 
 	if err := e.checkClosedPeriod(ctx, tx, req.TenantID, time.Now().UTC()); err != nil {
 		return nil, err
@@ -533,6 +611,11 @@ func (e *Engine) Reverse(ctx context.Context, req models.ReversalRequest) (*mode
 	accountTypes, err := e.lockAccounts(ctx, tx, accountIDs)
 	if err != nil {
 		return nil, err
+	}
+	for _, aid := range accountIDs {
+		if err := e.checkAccountStatus(ctx, tx, aid); err != nil {
+			return nil, err
+		}
 	}
 
 	var revTxnID uuid.UUID
@@ -593,13 +676,17 @@ func (e *Engine) Reverse(ctx context.Context, req models.ReversalRequest) (*mode
 		}
 	}
 
+	result := &models.PostResult{TransactionID: revTxnID, Status: "posted", Entries: len(entries)}
+	if err := e.saveIdempotencyRecord(ctx, tx, req.TenantID, req.IdempotencyKey, req, result, 201); err != nil {
+		return nil, fmt.Errorf("save idempotency record: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 
-	result := &models.PostResult{TransactionID: revTxnID, Status: "posted", Entries: len(entries)}
 	e.cacheIdempotency(ctx, req.TenantID, req.IdempotencyKey, result)
-	e.publisher.Publish(ctx, events.LedgerEvent{
+	e.publishEvent(ctx, events.LedgerEvent{
 		EventType:     "transaction.reversed",
 		TenantID:      req.TenantID,
 		TransactionID: revTxnID,
@@ -783,6 +870,100 @@ func (e *Engine) checkClosedPeriod(ctx context.Context, tx pgx.Tx, tenantID uuid
 	return nil
 }
 
+func (e *Engine) checkSpendControls(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID uuid.UUID,
+	entries []models.EntryLine,
+	accountTypes map[uuid.UUID]models.AccountType,
+) error {
+	// Aggregate total debits per (accountID, currency) for customer accounts in this transaction.
+	type acctCcy struct {
+		accountID uuid.UUID
+		currency  string
+	}
+	debitTotals := make(map[acctCcy]int64)
+	for _, entry := range entries {
+		if entry.Direction != models.Debit {
+			continue
+		}
+		if accType, ok := accountTypes[entry.AccountID]; !ok || !isCustomerAccount(accType) {
+			continue
+		}
+		debitTotals[acctCcy{accountID: entry.AccountID, currency: entry.Currency}] += entry.AmountMinor
+	}
+
+	for key, txnDebit := range debitTotals {
+		type controlRule struct {
+			controlType string
+			limitMinor  *int64
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT control_type, limit_minor
+			FROM spend_controls
+			WHERE tenant_id = $1
+			  AND account_id = $2
+			  AND is_active = true
+			  AND (currency IS NULL OR currency = $3)
+		`, tenantID, key.accountID, key.currency)
+		if err != nil {
+			return fmt.Errorf("query spend controls: %w", err)
+		}
+
+		var rules []controlRule
+		for rows.Next() {
+			var r controlRule
+			if err := rows.Scan(&r.controlType, &r.limitMinor); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan spend control: %w", err)
+			}
+			rules = append(rules, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		for _, r := range rules {
+			switch r.controlType {
+			case "risk_flag":
+				return ErrRiskBlocked
+			case "per_txn_max":
+				if r.limitMinor != nil && txnDebit > *r.limitMinor {
+					return ErrSpendControlExceeded
+				}
+			case "velocity_daily", "velocity_monthly":
+				if r.limitMinor == nil {
+					continue
+				}
+				window := "24 hours"
+				if r.controlType == "velocity_monthly" {
+					window = "30 days"
+				}
+				var recentDebits int64
+				err := tx.QueryRow(ctx, `
+					SELECT COALESCE(SUM(e.amount_minor), 0)
+					FROM entries e
+					JOIN transactions t ON t.id = e.transaction_id
+					WHERE e.account_id = $1
+					  AND e.direction = 'debit'
+					  AND e.currency = $2
+					  AND t.status = 'posted'
+					  AND t.created_at >= now() - $3::interval
+				`, key.accountID, key.currency, window).Scan(&recentDebits)
+				if err != nil {
+					return fmt.Errorf("check velocity limit: %w", err)
+				}
+				if recentDebits+txnDebit > *r.limitMinor {
+					return ErrSpendControlExceeded
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func isCustomerAccount(t models.AccountType) bool {
 	return t == models.UserWallet || t == models.MerchantWallet || t == models.Rewards || t == models.Escrow
 }
@@ -800,45 +981,89 @@ func (e *Engine) checkAccountStatus(ctx context.Context, tx pgx.Tx, accountID uu
 }
 
 func isUniqueViolation(err error) bool {
-	return err != nil && (errors.Is(err, pgx.ErrNoRows) == false &&
-		(err.Error() == "ERROR: duplicate key value violates unique constraint" ||
-		 contains(err.Error(), "duplicate key")))
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > 0 && findSubstr(s, substr))
-}
-
-func findSubstr(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
+func (e *Engine) publishEvent(ctx context.Context, event events.LedgerEvent) {
+	if e.publisher != nil {
+		e.publisher.Publish(ctx, event)
 	}
-	return false
+}
+
+func (e *Engine) saveIdempotencyRecord(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID uuid.UUID,
+	key string,
+	reqPayload any,
+	respPayload any,
+	statusCode int,
+) error {
+	if key == "" {
+		return nil
+	}
+	reqBytes, _ := json.Marshal(reqPayload)
+	sum := sha256.Sum256(reqBytes)
+	reqHash := hex.EncodeToString(sum[:])
+
+	respBytes, err := json.Marshal(respPayload)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO idempotency_records (tenant_id, idempotency_key, request_hash, response_body, status_code)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+	`, tenantID, key, reqHash, respBytes, statusCode)
+	return err
+}
+
+func (e *Engine) lookupIdempotencyDB(ctx context.Context, tenantID uuid.UUID, key string, out any) (bool, error) {
+	if key == "" {
+		return false, nil
+	}
+	var raw []byte
+	err := e.db.Pool.QueryRow(ctx, `
+		SELECT response_body
+		FROM idempotency_records
+		WHERE tenant_id = $1 AND idempotency_key = $2 AND expires_at > now()
+	`, tenantID, key).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (e *Engine) checkIdempotency(ctx context.Context, tenantID uuid.UUID, key string) (*models.PostResult, error) {
-	if e.redis == nil {
+	if key == "" {
 		return nil, nil
 	}
-	rkey := fmt.Sprintf("idem:%s:%s", tenantID, key)
-	val, err := e.redis.Get(ctx, rkey).Result()
-	if err == redis.Nil {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, nil
+	if e.redis != nil {
+		rkey := fmt.Sprintf("idem:%s:%s", tenantID, key)
+		if val, err := e.redis.Get(ctx, rkey).Result(); err == nil {
+			var result models.PostResult
+			if json.Unmarshal([]byte(val), &result) == nil {
+				return &result, nil
+			}
+		}
 	}
 	var result models.PostResult
-	if json.Unmarshal([]byte(val), &result) == nil {
+	if ok, err := e.lookupIdempotencyDB(ctx, tenantID, key, &result); err == nil && ok {
 		return &result, nil
 	}
 	return nil, nil
 }
 
 func (e *Engine) cacheIdempotency(ctx context.Context, tenantID uuid.UUID, key string, result *models.PostResult) {
-	if e.redis == nil {
+	if e.redis == nil || key == "" {
 		return
 	}
 	data, _ := json.Marshal(result)
@@ -847,26 +1072,27 @@ func (e *Engine) cacheIdempotency(ctx context.Context, tenantID uuid.UUID, key s
 }
 
 func (e *Engine) checkIdempotencyHold(ctx context.Context, tenantID uuid.UUID, key string) (*models.HoldResult, error) {
-	if e.redis == nil {
+	if key == "" {
 		return nil, nil
 	}
-	rkey := fmt.Sprintf("idem-hold:%s:%s", tenantID, key)
-	val, err := e.redis.Get(ctx, rkey).Result()
-	if err == redis.Nil {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, nil
+	if e.redis != nil {
+		rkey := fmt.Sprintf("idem-hold:%s:%s", tenantID, key)
+		if val, err := e.redis.Get(ctx, rkey).Result(); err == nil {
+			var result models.HoldResult
+			if json.Unmarshal([]byte(val), &result) == nil {
+				return &result, nil
+			}
+		}
 	}
 	var result models.HoldResult
-	if json.Unmarshal([]byte(val), &result) == nil {
+	if ok, err := e.lookupIdempotencyDB(ctx, tenantID, key, &result); err == nil && ok {
 		return &result, nil
 	}
 	return nil, nil
 }
 
 func (e *Engine) cacheIdempotencyHold(ctx context.Context, tenantID uuid.UUID, key string, result *models.HoldResult) {
-	if e.redis == nil {
+	if e.redis == nil || key == "" {
 		return
 	}
 	data, _ := json.Marshal(result)

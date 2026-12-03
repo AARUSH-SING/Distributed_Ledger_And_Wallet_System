@@ -57,6 +57,40 @@ Table "reconciliation_cases":
 - detected_at (timestamptz)
 `;
 
+export function validateReadOnlySql(rawSql: string): string {
+  const sql = rawSql.trim().replace(/;+\s*$/, '');
+  const normalizedSql = sql.toLowerCase();
+
+  if (!normalizedSql.startsWith('select') && !normalizedSql.startsWith('with')) {
+    throw new Error('Only SELECT queries are allowed.');
+  }
+  if (normalizedSql.includes(';')) {
+    throw new Error('Multi-statement queries are forbidden.');
+  }
+
+  const forbiddenKeywords = [
+    'insert',
+    'update',
+    'delete',
+    'drop',
+    'alter',
+    'truncate',
+    'grant',
+    'revoke',
+    'create',
+    'replace',
+    'copy',
+    'execute',
+    'call',
+  ];
+  for (const kw of forbiddenKeywords) {
+    if (new RegExp(`\\b${kw}\\b`, 'i').test(normalizedSql)) {
+      throw new Error(`Forbidden SQL keyword detected: ${kw}`);
+    }
+  }
+  return sql;
+}
+
 export class AiService {
   constructor(private pool: pg.Pool) {}
 
@@ -83,28 +117,14 @@ Guidelines:
 
       const sqlText = await this.callGemini(apiKey, sqlPrompt);
       const sqlMatch = /```sql\s*([\s\S]*?)\s*```/.exec(sqlText) || /```\s*([\s\S]*?)\s*```/.exec(sqlText);
-      const sql = sqlMatch ? sqlMatch[1].trim() : sqlText.trim();
-
-      // Strict read-only SQL validation
-      const forbiddenKeywords = ['insert', 'update', 'delete', 'drop', 'alter', 'truncate', 'grant', 'create', 'replace', ';'];
-      const normalizedSql = sql.toLowerCase();
-      if (!normalizedSql.startsWith('select')) {
-        throw new Error('Only SELECT queries are allowed.');
-      }
-      for (const kw of forbiddenKeywords) {
-        if (kw === ';' && normalizedSql.includes(kw)) {
-          throw new Error('Multi-statement queries are forbidden.');
-        }
-        if (normalizedSql.match(new RegExp(`\\b${kw}\\b`))) {
-          throw new Error(`Forbidden SQL keyword detected: ${kw}`);
-        }
-      }
+      const rawSql = sqlMatch ? sqlMatch[1].trim() : sqlText.trim();
+      const sql = validateReadOnlySql(rawSql);
 
       // Execute SQL query
       const result = await this.pool.query(sql);
 
       // Generate Explanation
-      const explainPrompt = `You are a financial operations assistant for FinLedger OS.
+      const explainPrompt = `You are a financial operations assistant for FinLego OS.
 The user asked: "${userQuery}"
 The SQL query executed was:
 \`\`\`sql
@@ -202,12 +222,12 @@ Draft a professional, concise email/summary to be shared with the finance and op
   private async fallbackQuery(tenantId: string, userQuery: string): Promise<{ sql?: string; answer: string; data?: any[] }> {
     const q = userQuery.toLowerCase();
     
-    // Fallback 1: Get Balance of Owner ID
-    if (q.includes('balance') && q.match(/owner-?\d+|user-?\d+|merchant-?\d+/)) {
-      const match = q.match(/(owner-?\d+|user-?\d+|merchant-?\d+)/);
-      const ownerId = match ? match[1] : '';
-      const sql = `SELECT a.owner_id, a.account_type, bs.posted_balance_minor, bs.available_balance_minor, a.currency 
-FROM accounts a JOIN balance_snapshots bs ON bs.account_id = a.id 
+    // Fallback 1: Get Balance of Owner ID (e.g. "balance of alice" or "balance of user-1")
+    const ownerMatch = q.match(/(?:balance|account|wallet)\s+(?:of|for)\s+([a-z0-9_-]+)/);
+    if (q.includes('balance') && ownerMatch) {
+      const ownerId = ownerMatch[1];
+      const sql = `SELECT a.owner_id, a.account_type, bs.posted_balance_minor, bs.available_balance_minor, a.currency
+FROM accounts a JOIN balance_snapshots bs ON bs.account_id = a.id
 WHERE a.tenant_id = '${tenantId}' AND a.owner_id = $1`;
       const res = await this.pool.query(sql, [ownerId]);
       if (res.rows.length === 0) {

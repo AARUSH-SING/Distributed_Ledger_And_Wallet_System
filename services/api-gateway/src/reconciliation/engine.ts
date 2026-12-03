@@ -45,113 +45,157 @@ export class ReconciliationEngine {
   }
 
   async runReconciliation(tenantId: string, source: string): Promise<ReconResult> {
-    const client = await this.pool.connect();
     let matched = 0;
     let exceptions = 0;
     let casesCreated = 0;
 
-    try {
-      await client.query('BEGIN');
+    const unmatched = await this.pool.query(
+      `SELECT id, provider_ref, amount_minor, currency, direction
+       FROM external_statement_lines
+       WHERE tenant_id = $1 AND source = $2 AND match_status = 'unmatched'`,
+      [tenantId, source]
+    );
 
-      const unmatched = await client.query(
-        `SELECT id, provider_ref, amount_minor, currency, direction
-         FROM external_statement_lines
-         WHERE tenant_id = $1 AND source = $2 AND match_status = 'unmatched'
-         FOR UPDATE`,
-        [tenantId, source]
+    for (const line of unmatched.rows) {
+      const internal = await this.pool.query(
+        `SELECT t.id, er.provider_ref
+         FROM transactions t
+         JOIN external_references er ON er.transaction_id = t.id
+         WHERE t.tenant_id = $1 AND er.provider = $2 AND er.provider_ref = $3
+         AND t.status = 'posted'`,
+        [tenantId, source, line.provider_ref]
       );
 
-      for (const line of unmatched.rows) {
-        const internal = await client.query(
-          `SELECT t.id, er.provider_ref
-           FROM transactions t
-           JOIN external_references er ON er.transaction_id = t.id
-           WHERE t.tenant_id = $1 AND er.provider = $2 AND er.provider_ref = $3
-           AND t.status = 'posted'`,
-          [tenantId, source, line.provider_ref]
+      if (internal.rows.length === 1) {
+        await this.pool.query(
+          `UPDATE external_statement_lines
+           SET match_status = 'matched', matched_transaction_id = $2
+           WHERE id = $1 AND match_status = 'unmatched'`,
+          [line.id, internal.rows[0].id]
         );
+        matched++;
+      } else if (internal.rows.length === 0) {
+        // Post suspense entry outside the DB transaction so HTTP I/O never holds SQL row locks.
+        const matchedTxId = await this.postSuspenseEntry(tenantId, source, line);
 
-        if (internal.rows.length === 1) {
-          await client.query(
-            `UPDATE external_statement_lines
-             SET match_status = 'matched', matched_transaction_id = $2
-             WHERE id = $1`,
-            [line.id, internal.rows[0].id]
-          );
-          matched++;
-        } else if (internal.rows.length === 0) {
-          // Post to Suspense Account to keep books balanced
-          let matchedTxId: string | null = null;
-          try {
-            const accountsRes = await client.query(
-              `SELECT id, account_type FROM accounts
-               WHERE tenant_id = $1 AND account_type IN ('settlement', 'suspense') AND currency = $2`,
-              [tenantId, line.currency]
-            );
-            const settlementAcc = accountsRes.rows.find((r) => r.account_type === 'settlement')?.id;
-            const suspenseAcc = accountsRes.rows.find((r) => r.account_type === 'suspense')?.id;
-
-            if (settlementAcc && suspenseAcc) {
-              const entries = line.direction === 'credit'
-                ? [
-                    { account_id: settlementAcc, direction: 'debit', amount_minor: Number(line.amount_minor), currency: line.currency },
-                    { account_id: suspenseAcc, direction: 'credit', amount_minor: Number(line.amount_minor), currency: line.currency },
-                  ]
-                : [
-                    { account_id: suspenseAcc, direction: 'debit', amount_minor: Number(line.amount_minor), currency: line.currency },
-                    { account_id: settlementAcc, direction: 'credit', amount_minor: Number(line.amount_minor), currency: line.currency },
-                  ];
-
-              const postRes = await this.posting.post({
-                tenant_id: tenantId,
-                type: 'settlement',
-                idempotency_key: `recon-suspense-${line.id}`,
-                description: `Suspense post: unmatched ${line.direction} from ${source} (ref: ${line.provider_ref})`,
-                actor: 'reconciliation_engine',
-                entries,
-              }) as { transaction_id: string };
-
-              matchedTxId = postRes.transaction_id;
-            }
-          } catch (postErr) {
-            console.error('Failed to post suspense transaction:', postErr);
-          }
-
+        const client = await this.pool.connect();
+        try {
+          await client.query('BEGIN');
           await client.query(
             `UPDATE external_statement_lines
              SET match_status = 'exception', matched_transaction_id = $2
-             WHERE id = $1`,
+             WHERE id = $1 AND match_status = 'unmatched'`,
             [line.id, matchedTxId]
           );
-
-          await this.createCase(client, tenantId, 'unmatched', 'medium', source,
-            line.provider_ref, line.amount_minor, line.currency,
-            `No matching internal transaction found. Suspense entry posted: ${matchedTxId || 'failed'}`);
+          await this.createCase(
+            client,
+            tenantId,
+            'unmatched',
+            'medium',
+            source,
+            line.provider_ref,
+            line.amount_minor,
+            line.currency,
+            `No matching internal transaction found. Suspense entry posted: ${matchedTxId ?? 'failed'}`
+          );
+          await client.query('COMMIT');
           exceptions++;
           casesCreated++;
-        } else {
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
+        }
+      } else {
+        const client = await this.pool.connect();
+        try {
+          await client.query('BEGIN');
           await client.query(
-            `UPDATE external_statement_lines SET match_status = 'exception' WHERE id = $1`,
+            `UPDATE external_statement_lines SET match_status = 'exception' WHERE id = $1 AND match_status = 'unmatched'`,
             [line.id]
           );
-          await this.createCase(client, tenantId, 'duplicate', 'high', source,
-            line.provider_ref, line.amount_minor, line.currency,
-            `Multiple internal matches (${internal.rows.length}) for external ref`);
+          await this.createCase(
+            client,
+            tenantId,
+            'duplicate',
+            'high',
+            source,
+            line.provider_ref,
+            line.amount_minor,
+            line.currency,
+            `Multiple internal matches (${internal.rows.length}) for external ref`
+          );
+          await client.query('COMMIT');
           exceptions++;
           casesCreated++;
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
         }
       }
+    }
 
-      await this.detectDrift(client, tenantId);
-      await client.query('COMMIT');
+    const driftClient = await this.pool.connect();
+    try {
+      await driftClient.query('BEGIN');
+      await this.detectDrift(driftClient, tenantId);
+      await driftClient.query('COMMIT');
     } catch (err) {
-      await client.query('ROLLBACK');
+      await driftClient.query('ROLLBACK');
       throw err;
     } finally {
-      client.release();
+      driftClient.release();
     }
 
     return { matched, exceptions, cases_created: casesCreated };
+  }
+
+  private async postSuspenseEntry(
+    tenantId: string,
+    source: string,
+    line: { id: string; provider_ref: string; amount_minor: number | string; currency: string; direction: string }
+  ): Promise<string | null> {
+    try {
+      const accountsRes = await this.pool.query(
+        `SELECT id, account_type FROM accounts
+         WHERE tenant_id = $1 AND account_type IN ('settlement', 'suspense') AND currency = $2`,
+        [tenantId, line.currency]
+      );
+      const settlementAcc = accountsRes.rows.find((r) => r.account_type === 'settlement')?.id;
+      const suspenseAcc = accountsRes.rows.find((r) => r.account_type === 'suspense')?.id;
+
+      if (!settlementAcc || !suspenseAcc) {
+        return null;
+      }
+
+      const amount = Number(line.amount_minor);
+      const entries = line.direction === 'credit'
+        ? [
+            { account_id: settlementAcc, direction: 'debit', amount_minor: amount, currency: line.currency },
+            { account_id: suspenseAcc, direction: 'credit', amount_minor: amount, currency: line.currency },
+          ]
+        : [
+            { account_id: suspenseAcc, direction: 'debit', amount_minor: amount, currency: line.currency },
+            { account_id: settlementAcc, direction: 'credit', amount_minor: amount, currency: line.currency },
+          ];
+
+      const postRes = await this.posting.post({
+        tenant_id: tenantId,
+        type: 'settlement',
+        idempotency_key: `recon-suspense-${line.id}`,
+        description: `Suspense post: unmatched ${line.direction} from ${source} (ref: ${line.provider_ref})`,
+        actor: 'reconciliation_engine',
+        entries,
+      }) as { transaction_id: string };
+
+      return postRes.transaction_id;
+    } catch (postErr) {
+      console.error('Failed to post suspense transaction:', postErr);
+      return null;
+    }
   }
 
   async detectAnomalies(tenantId: string) {

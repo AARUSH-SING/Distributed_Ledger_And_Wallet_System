@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  posting-engine:
+    name: Go Posting Engine (vet & integration tests)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: finlego
+          POSTGRES_PASSWORD: finlego_dev
+          POSTGRES_DB: ledger
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U finlego -d ledger"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: services/posting-engine/go.sum
+
+      - name: Initialize schema
+        env:
+          PGPASSWORD: finlego_dev
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          psql -h localhost -U finlego -d ledger -f migrations/001_init.sql
+
+      - name: Run go vet & tests
+        working-directory: services/posting-engine
+        env:
+          TEST_DATABASE_URL: postgres://finlego:finlego_dev@localhost:5432/ledger?sslmode=disable
+          TEST_REDIS_URL: localhost:6379
+        run: |
+          go vet ./...
+          go test -v -race ./...
+
+  api-gateway:
+    name: API Gateway (build & unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: services/api-gateway/package-lock.json
+
+      - name: Install, build & test
+        working-directory: services/api-gateway
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+  dashboard:
+    name: Admin Dashboard (typecheck & Vite build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Install & build
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build

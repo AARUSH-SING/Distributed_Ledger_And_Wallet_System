@@ -239,6 +239,12 @@ func (h *Handler) handleLedgerError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ledger.ErrInvalidAmount):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ledger.ErrClosedPeriod):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, ledger.ErrSpendControlExceeded):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, ledger.ErrRiskBlocked):
+		writeError(w, http.StatusForbidden, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
 	}

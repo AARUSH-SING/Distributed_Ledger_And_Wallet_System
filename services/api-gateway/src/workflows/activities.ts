@@ -114,8 +114,13 @@ export async function executeExternalPayout(input: {
   currency: string;
   idempotencyKey: string;
 }): Promise<ExternalPayoutResult> {
-  // In a production setup this would call an external bank / payout service.
-  // For this platform scaffold, simulate a provider response with a deterministic external reference.
+  // Deterministic failure trigger for testing saga compensation (releaseHold).
+  if (input.toExternalRef.startsWith('fail-')) {
+    return {
+      success: false,
+      providerRef: `bank-${input.toExternalRef}-${input.idempotencyKey}`,
+    };
+  }
   return {
     success: true,
     providerRef: `bank-${input.toExternalRef}-${input.idempotencyKey}`,

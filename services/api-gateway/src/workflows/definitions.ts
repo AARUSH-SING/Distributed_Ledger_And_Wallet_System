@@ -9,12 +9,12 @@
  * To run workers:
  *   npx tsx src/workflows/worker.ts
  *
- * Sagard's reference architecture: the workflow layer handles retries,
- * idempotency, compensations, and partner failure recovery while the
- * posting engine remains the single source of truth for balances.
+ * The workflow layer handles retries, idempotency, compensations,
+ * and partner failure recovery while the Go posting engine remains
+ * the single source of truth for balances.
  */
 
-import { proxyActivities } from '@temporalio/workflow';
+import { condition, defineSignal, proxyActivities, setHandler } from '@temporalio/workflow';
 
 export interface PayoutInput {
   tenantId: string;
@@ -40,6 +40,19 @@ export interface ReconciliationBatchInput {
   source: string;
 }
 
+export interface FxConversionInput {
+  tenantId: string;
+  sourceAccountId: string;
+  targetAccountId: string;
+  fxClearingSourceAccountId: string;
+  fxClearingTargetAccountId: string;
+  sourceAmountMinor: number;
+  sourceCurrency: string;
+  targetAmountMinor: number;
+  targetCurrency: string;
+  idempotencyKey: string;
+}
+
 interface Activities {
   placeHold(input: {
     tenantId: string;
@@ -61,7 +74,14 @@ interface Activities {
     toAccountId: string;
     idempotencyKey: string;
     actor: string;
-  }): Promise<{ transaction_id: string }>;  
+  }): Promise<{ transaction_id: string }>;
+  postSettlement(input: {
+    tenantId: string;
+    entries: Array<{ account_id: string; direction: string; amount_minor: number; currency: string }>;
+    idempotencyKey: string;
+    description: string;
+    actor: string;
+  }): Promise<{ transaction_id: string }>;
   executeExternalPayout(input: {
     tenantId: string;
     toExternalRef: string;
@@ -76,19 +96,23 @@ interface Activities {
     bankRef?: string;
     networkRef?: string;
   }): Promise<void>;
-  runReconciliation(input: { tenantId: string; source: string }): Promise<{ matched: number; exceptions: number }>; 
+  runReconciliation(input: { tenantId: string; source: string }): Promise<{ matched: number; exceptions: number }>;
 }
 
 const {
   placeHold,
   releaseHold,
   captureHold,
+  postSettlement,
   executeExternalPayout,
   recordExternalReference,
   runReconciliation,
 } = proxyActivities<Activities>({
   startToCloseTimeout: '5 minutes',
 });
+
+export const captureCardSignal = defineSignal('captureCardPayment');
+export const cancelCardSignal = defineSignal('cancelCardPayment');
 
 // Workflow names registered with Temporal
 export const WORKFLOWS = {
@@ -156,12 +180,21 @@ export async function payoutWorkflow(input: PayoutInput): Promise<{ transactionI
 /**
  * Card payment workflow steps:
  * 1. Place auth hold
- * 2. Wait for capture signal (from card network webhook)
- * 3. Capture hold → merchant account
- * 4. Post interchange fee entries
- * 5. On timeout: release hold
+ * 2. Wait for capture or cancel signal (from card network webhook) up to 7 days
+ * 3. Capture hold -> merchant account, or release hold on cancel/timeout
+ * 4. Record card network external reference for reconciliation
  */
-export async function cardPaymentWorkflow(input: CardPaymentInput): Promise<{ holdId: string }> {
+export async function cardPaymentWorkflow(
+  input: CardPaymentInput
+): Promise<{ holdId: string; status: 'captured' | 'released'; transactionId: string }> {
+  const state: { decision: 'pending' | 'capture' | 'cancel' } = { decision: 'pending' };
+  setHandler(captureCardSignal, () => {
+    state.decision = 'capture';
+  });
+  setHandler(cancelCardSignal, () => {
+    state.decision = 'cancel';
+  });
+
   const holdResult = await placeHold({
     tenantId: input.tenantId,
     accountId: input.walletAccountId,
@@ -171,7 +204,85 @@ export async function cardPaymentWorkflow(input: CardPaymentInput): Promise<{ ho
     actor: 'workflow-card-payment',
   });
 
-  return { holdId: holdResult.hold_id };
+  const signaled = await condition(() => state.decision !== 'pending', '7 days');
+
+  if (signaled && state.decision === 'capture') {
+    const captureResult = await captureHold({
+      tenantId: input.tenantId,
+      holdId: holdResult.hold_id,
+      toAccountId: input.merchantAccountId,
+      idempotencyKey: `${input.idempotencyKey}-capture`,
+      actor: 'workflow-card-payment',
+    });
+
+    await recordExternalReference({
+      transactionId: captureResult.transaction_id,
+      provider: 'card_network',
+      providerRef: input.cardNetworkRef,
+      networkRef: input.cardNetworkRef,
+    });
+
+    return {
+      holdId: holdResult.hold_id,
+      status: 'captured',
+      transactionId: captureResult.transaction_id,
+    };
+  }
+
+  const releaseResult = await releaseHold({
+    tenantId: input.tenantId,
+    holdId: holdResult.hold_id,
+    idempotencyKey: `${input.idempotencyKey}-release`,
+    actor: 'workflow-card-payment',
+  });
+
+  return {
+    holdId: holdResult.hold_id,
+    status: 'released',
+    transactionId: releaseResult.transaction_id,
+  };
+}
+
+/**
+ * Dual-currency FX conversion workflow: posts balanced debit/credit legs per currency.
+ */
+export async function fxConversionWorkflow(
+  input: FxConversionInput
+): Promise<{ transactionId: string }> {
+  const result = await postSettlement({
+    tenantId: input.tenantId,
+    idempotencyKey: `${input.idempotencyKey}-fx`,
+    description: `FX conversion ${input.sourceCurrency} -> ${input.targetCurrency}`,
+    actor: 'workflow-fx-conversion',
+    entries: [
+      {
+        account_id: input.sourceAccountId,
+        direction: 'debit',
+        amount_minor: input.sourceAmountMinor,
+        currency: input.sourceCurrency,
+      },
+      {
+        account_id: input.fxClearingSourceAccountId,
+        direction: 'credit',
+        amount_minor: input.sourceAmountMinor,
+        currency: input.sourceCurrency,
+      },
+      {
+        account_id: input.fxClearingTargetAccountId,
+        direction: 'debit',
+        amount_minor: input.targetAmountMinor,
+        currency: input.targetCurrency,
+      },
+      {
+        account_id: input.targetAccountId,
+        direction: 'credit',
+        amount_minor: input.targetAmountMinor,
+        currency: input.targetCurrency,
+      },
+    ],
+  }) as { transaction_id: string };
+
+  return { transactionId: result.transaction_id };
 }
 
 export async function reconciliationBatchWorkflow(input: ReconciliationBatchInput): Promise<{ matched: number; exceptions: number }> {

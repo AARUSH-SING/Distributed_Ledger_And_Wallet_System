@@ -56,10 +56,20 @@ export interface ReconCase {
 
 export const apiClient = {
   getWallets: () => api<Wallet[]>(`/api/v1/wallets?tenant_id=${TENANT}`),
-  createWallet: (ownerId: string, currency = 'USD') =>
+  createWallet: (
+    ownerId: string,
+    currency = 'USD',
+    accountType: 'user_wallet' | 'merchant_wallet' = 'user_wallet'
+  ) =>
     api<Wallet>('/api/v1/wallets', {
       method: 'POST',
-      body: JSON.stringify({ owner_id: ownerId, currency, tenant_id: TENANT }),
+      body: JSON.stringify({
+        owner_id: ownerId,
+        owner_type: accountType === 'merchant_wallet' ? 'merchant' : 'user',
+        account_type: accountType,
+        currency,
+        tenant_id: TENANT,
+      }),
     }),
   getBalance: (id: string) => api<Balance>(`/api/v1/wallets/${id}/balance`),
   getStatement: (id: string) => api<unknown[]>(`/api/v1/wallets/${id}/statement`),
