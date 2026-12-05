@@ -27,6 +27,9 @@ type Publisher struct {
 }
 
 func NewPublisher(brokers string) *Publisher {
+	if brokers == "" || brokers == "disabled" {
+		return &Publisher{}
+	}
 	return &Publisher{
 		writer: &kafka.Writer{
 			Addr:         kafka.TCP(brokers),
@@ -39,6 +42,9 @@ func NewPublisher(brokers string) *Publisher {
 }
 
 func (p *Publisher) Publish(ctx context.Context, event LedgerEvent) {
+	if p == nil || p.writer == nil {
+		return
+	}
 	if event.EventID == "" {
 		event.EventID = uuid.New().String()
 	}

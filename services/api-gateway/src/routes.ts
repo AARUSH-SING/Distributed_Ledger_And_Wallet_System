@@ -13,7 +13,7 @@ interface Deps {
   pool: pg.Pool;
   posting: PostingClient;
   reconciliation: ReconciliationEngine;
-  workflowClient: WorkflowClient;
+  workflowClient: WorkflowClient | null;
   ai: AiService;
 }
 
@@ -211,6 +211,10 @@ export function registerRoutes(app: Express, deps: Deps) {
 
   app.post('/api/v1/workflows/payouts', async (req: Request, res: Response) => {
     try {
+      if (!workflowClient) {
+        res.status(503).json({ error: 'Temporal workflow engine is not configured in this environment' });
+        return;
+      }
       const tenantId = req.body.tenant_id ?? config.demoTenantId;
       const idempotencyKey = req.headers['idempotency-key'] as string ?? req.body.idempotency_key ?? uuidv4();
       const workflowId = `payout-${tenantId}-${idempotencyKey}`;
@@ -238,6 +242,10 @@ export function registerRoutes(app: Express, deps: Deps) {
 
   app.post('/api/v1/workflows/reconciliation', async (req: Request, res: Response) => {
     try {
+      if (!workflowClient) {
+        res.status(503).json({ error: 'Temporal workflow engine is not configured in this environment' });
+        return;
+      }
       const tenantId = req.body.tenant_id ?? config.demoTenantId;
       const workflowId = `recon-${tenantId}-${req.body.source}-${Date.now()}`;
 

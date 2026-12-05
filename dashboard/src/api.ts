@@ -1,4 +1,8 @@
-const API = import.meta.env.VITE_API_URL ?? 'http://localhost:3001';
+const API = import.meta.env.VITE_API_URL ?? (
+  typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1'
+    ? ''
+    : 'http://localhost:3001'
+);
 const TENANT = '00000000-0000-0000-0000-000000000001';
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {

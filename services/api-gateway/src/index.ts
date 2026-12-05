@@ -13,8 +13,16 @@ async function main() {
   const posting = new PostingClient(config.postingEngineUrl);
   const reconciliation = new ReconciliationEngine(pool, posting);
   const ai = new AiService(pool);
-  const connection = await Connection.connect({ address: config.temporalAddress });
-  const workflowClient = new WorkflowClient({ connection });
+
+  let workflowClient: WorkflowClient | null = null;
+  if (config.temporalAddress && config.temporalAddress !== 'disabled') {
+    try {
+      const connection = await Connection.connect({ address: config.temporalAddress });
+      workflowClient = new WorkflowClient({ connection });
+    } catch (err) {
+      console.warn('temporal unavailable, workflow endpoints disabled:', err instanceof Error ? err.message : err);
+    }
+  }
 
   const app = express();
   app.use(cors());

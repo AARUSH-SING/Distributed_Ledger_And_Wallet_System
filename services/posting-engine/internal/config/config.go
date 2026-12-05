@@ -10,11 +10,19 @@ type Config struct {
 }
 
 func Load() Config {
+	httpAddr := os.Getenv("HTTP_ADDR")
+	if httpAddr == "" {
+		if port := os.Getenv("PORT"); port != "" {
+			httpAddr = ":" + port
+		} else {
+			httpAddr = ":8080"
+		}
+	}
 	return Config{
 		DatabaseURL:  envOr("DATABASE_URL", "postgres://finlego:finlego_dev@localhost:5432/ledger?sslmode=disable"),
 		RedisURL:     envOr("REDIS_URL", "redis://localhost:6379"),
 		KafkaBrokers: envOr("KAFKA_BROKERS", "localhost:9092"),
-		HTTPAddr:     envOr("HTTP_ADDR", ":8080"),
+		HTTPAddr:     httpAddr,
 	}
 }
 
